@@ -18,20 +18,180 @@ Tables below summarise my recommendations and score - click on a variable in the
 #| label: setup
 #| echo: false
 #| output: false
+library(DBI)
 library(tidyverse)
+library(glue)
 library(here)
 
-i_am("index.qmd")
 
 source(here("R", "extract_recommendations.R"))
 
-qmd_files <- list.files(here(), pattern = "\\.qmd$", full.names = TRUE) |>
+qmd_files <- list.files(
+  here(),
+  pattern = "radb-.+\\.qmd$",
+  full.names = TRUE
+) |>
   discard(\(f) basename(f) == "index.qmd")
 
 recs <- purrr::map(qmd_files, extract_recommendations) |> list_rbind()
+
+here::i_am("index.qmd")
+
+# requres RPostgres to be built + installed
+# which in turn requres PSQL to be installed
+
+# read in project-specific renviron
+readRenviron(here::here(".Renviron"))
+
+# Check renviron variables exist
+pg_sysenv <- Sys.getenv(c(
+  "PGHOST",
+  "PGPORT",
+  "PGDATABASE",
+  "PGUSER",
+  "PGPASSWORD"
+))
+
+# check all exist
+stopifnot(!("" %in% pg_sysenv))
+# assign in environment
+list2env(as.list(pg_sysenv), envir = globalenv())
+
+con <- dbConnect(
+  RPostgres::Postgres(),
+  dbname = PGDATABASE,
+  host = PGHOST,
+  port = PGPORT,
+  user = PGUSER,
+  password = PGPASSWORD
+)
+
+set.seed(123)
+
+## Functions ##
+sample_n_safe <- function(x, n) {
+  x_unique <- unique(x)
+  x_unique[sample.int(length(x_unique), min(n, length(x_unique)))]
+}
+
+classify_value <- function(x) {
+  recode_values(x, c(NA, NULL) ~ "NA or NULL", 0 ~ "0", default = ">0")
+}
+
+kable_abbreviate <- function(x, n) {
+  table <- slice_head(x, n = n) |> knitr::kable()
+  nrows <- nrow(x)
+  print(table)
+  if (nrows > n) {
+    print(glue("\n\n*and {nrows - n} more rows*"))
+  }
+}
+
+kable_glimpse <- function(x, n = 20, width = 40) {
+  summary <- tibble(
+    name = names(x),
+    type = vapply(x, \(col) class(col)[1], character(1)),
+    n_na = vapply(x, \(col) sum(is.na(col)), integer(1)),
+    n_distinct = vapply(x, n_distinct, integer(1)),
+    examples = vapply(
+      x,
+      \(col) {
+        sample_n_safe(col[!is.na(col)], n) |>
+          as.character() |>
+          # \r escape in some comments needs to be removed
+          str_replace(pattern = "\\r", replacement = "") |>
+          str_trunc(width) |>
+          str_flatten_comma()
+      },
+      character(1)
+    )
+  )
+  cat(glue("{ncol(x)} cols x {nrow(x)} rows\n\n"))
+  print(knitr::kable(summary))
+}
+```
+# RADB Overview
+
+Which are the main tables in RADB?
+
+```{r}
+#| label: table-sizes
+#| output: asis
+# relevant tables?
+# eyeballed from tables list as of 09.11.2026
+tables <- c(
+  "analytical_method",
+  "chemical_identifiers",
+  "chemical_name_lookup",
+  "data_source",
+  "data_type",
+  "data_type_sub",
+  "environ_compartment",
+  "environmental_con",
+  "exposure_env_summary",
+  "exposure_types_sample_matrix",
+  "extraction_method",
+  "fraction",
+  "gender",
+  "lifestage",
+  "measured_category",
+  "measured_type",
+  "parent_compounds",
+  "ref_id_type",
+  "reliab_eval_sys",
+  "sample_matrix",
+  "sampling_method",
+  "sites",
+  "species",
+  "species_identifier",
+  "stressor_source",
+  "stressor_type",
+  "taxonomy_ncbi_unique",
+  "tissue_ontology",
+  "units_conversion",
+  "user_ref"
+)
+
+# table sizes
+table_sizes <- dbGetQuery(
+  con,
+  "SELECT 
+    relname AS TableName, 
+    n_live_tup AS RowCount
+FROM 
+    pg_stat_user_tables
+ORDER BY 
+    n_live_tup DESC;
+"
+)
+
+table_sizes |>
+  mutate(Relevant = tablename %in% tables) |>
+  knitr::kable()
+
+# TODO: Move to index QMD. What's exposure_env_summary for?
 ```
 
-## Documents
+We know already that `environmental_con` and `sites` are likely to be the most relevant tables for us, so they're a good place to start. 
+
+## Constraints
+
+Before we do so, is there data validation/constraints associated with the database?
+
+```{r}
+#| label: constraints
+#| output: asis
+database_constraints <- dbGetQuery(
+  con,
+  "SELECT * FROM information_schema.table_constraints;"
+)
+
+database_constraints |> kable_abbreviate(n = 20)
+```
+
+Nothing that appears to be a column constraint.
+
+## Tables
 
 ```{r}
 #| label: doc-links

@@ -1,0 +1,386 @@
+---
+title: "eData vocabulary upload"
+code-fold: true
+---
+
+Purpose: explore some of the simpler eData vocab and tables with a view to adding them to RADB (so we can access them from eData...)
+
+```{r}
+#| label: setup
+#| echo: false
+#| output: false
+library(DBI)
+library(tidyverse)
+library(glue)
+library(here)
+library(arrow)
+
+here::i_am("edata-upload.qmd")
+
+# requres RPostgres to be built + installed
+# which in turn requres PSQL to be installed
+
+# read in project-specific renviron
+readRenviron(here::here(".Renviron"))
+
+# Check renviron variables exist
+pg_sysenv <- Sys.getenv(c(
+  "PGHOST",
+  "PGPORT",
+  "PGDATABASE",
+  "PGUSER",
+  "PGPASSWORD"
+))
+
+# check all exist
+stopifnot(!("" %in% pg_sysenv))
+# assign in environment
+list2env(as.list(pg_sysenv), envir = globalenv())
+
+con <- dbConnect(
+  RPostgres::Postgres(),
+  dbname = PGDATABASE,
+  host = PGHOST,
+  port = PGPORT,
+  user = PGUSER,
+  password = PGPASSWORD
+)
+
+set.seed(123)
+
+## Functions ##
+sample_n_safe <- function(x, n) {
+  x_unique <- unique(x)
+  x_unique[sample.int(length(x_unique), min(n, length(x_unique)))]
+}
+
+classify_value <- function(x) {
+  recode_values(x, c(NA, NULL) ~ "NA or NULL", 0 ~ "0", default = ">0")
+}
+
+kable_abbreviate <- function(x, n) {
+  table <- slice_head(x, n = n) |> knitr::kable()
+  nrows <- nrow(x)
+  print(table)
+  if (nrows > n) {
+    print(glue("\n\n*and {nrows - n} more rows*"))
+  }
+}
+
+kable_glimpse <- function(x, n = 20, width = 40) {
+  summary <- tibble(
+    name = names(x),
+    type = vapply(x, \(col) class(col)[1], character(1)),
+    n_na = vapply(x, \(col) sum(is.na(col)), integer(1)),
+    n_distinct = vapply(x, n_distinct, integer(1)),
+    examples = vapply(
+      x,
+      \(col) {
+        sample_n_safe(col[!is.na(col)], n) |>
+          as.character() |>
+          # \r escape in some comments needs to be removed
+          str_replace(pattern = "\\r", replacement = "") |>
+          str_trunc(width) |>
+          str_flatten_comma()
+      },
+      character(1)
+    )
+  )
+  cat(glue("{ncol(x)} cols x {nrow(x)} rows\n\n"))
+  print(knitr::kable(summary))
+}
+```
+
+
+```{r}
+# Source - https://stackoverflow.com/a/44250342
+# Posted by qfazille, modified by community. See post 'Timeline' for change history
+# Retrieved 2026-12-03, License - CC BY-SA 4.0
+
+all_schemas <- DBI::dbGetQuery(
+  con,
+  "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA"
+)
+
+
+information_schema <- DBI::dbListObjects(con, Id(schema = "information_schema"))
+pg_catalog <- DBI::dbListObjects(con, Id(schema = "pg_catalog"))
+public <- DBI::dbListObjects(con, Id(schema = "public"))
+```
+
+I don't immediately know what to do with any of these...
+
+```{r}
+information_schema |> kable_abbreviate(n = 20)
+```
+
+```{r}
+pg_catalog |> kable_abbreviate(n = 20)
+```
+
+```{r}
+public |> kable_abbreviate(n = 20)
+```
+
+# Arrow Data Schema
+
+We could, for example, attempt to convert a data frame to an Arrow schema. Kim suggested that Arrow might be a way to go, although I don't know enough to understand why.
+
+```{r}
+campaign_schema <- eDataDRF::initialise_campaign_tibble() |> schema()
+
+campaign_schema_w_metadata <- campaign_schema$WithMetadata(list(
+  CAMPAIGN_NAME_SHORT = "a short campaign name"
+))
+
+campaign_schema_w_metadata$metadata
+```
+
+We can add metadata to a schema:
+
+```{r}
+df <- data.frame(col1 = 2:4, col2 = c(0.1, 0.3, 0.5))
+tab1 <- arrow_table(df)
+schema(tab1)
+
+tab1$metadata
+```
+
+# Local RADB Copy
+
+See `bash/dump_radb.sh`. It's a big database! I've set up the local envvar so we can access it via R:
+
+
+```{r}
+con_local <- dbConnect(
+  RPostgres::Postgres(),
+  dbname = "radb_local",
+  host = "localhost",
+  port = 5432,
+  user = Sys.getenv("LOCALUSER"),
+  password = Sys.getenv("LOCALPASSWORD")
+)
+
+dbListTables(con_local)
+```
+
+We can now experiment with adding tables:
+
+
+```{r}
+dbGetQuery(
+  con_local,
+  "CREATE TABLE edata_testtable (
+  id SERIAL NOT NULL,
+  name VARCHAR(100) NOT NULL,
+  type VARCHAR(100) NOT NULL
+);"
+)
+
+dbSendQuery(
+  con_local,
+  "INSERT INTO edata_testtable (name, type)
+  VALUES
+  ('Dog', 'Animal')
+"
+)
+
+dbGetQuery(con_local, "SELECT * FROM edata_testtable;")
+```
+
+So, we can add tables, and data to said tables. It would be nice to be able to annotate them, too.
+
+
+```{r}
+dbSendQuery(
+  con_local,
+  "COMMENT ON TABLE edata_testtable IS 'A test table set up as a little experiment';
+"
+)
+
+dbGetQuery(
+  con_local,
+  "SELECT obj_description('public.edata_testtable'::regclass);"
+)
+
+dbSendQuery(
+  con_local,
+  "COMMENT ON COLUMN edata_testtable.name IS 'The name of an entity.';
+"
+)
+
+dbGetQuery(con_local, "\dt+")
+```
+
+Cool. Currently a lot of our vocabulary is stored as vectors/lists. If we want to store it in a database, we will have to alter it somewhat. Let's take the example of `environ_compartments_sub_vocabulary()`, which encodes both `ENVIRONMENTAL_COMPARTMENT` and `ENVIRONMENTAL_COMPARTMENT_SUB` as a nested list.
+
+
+```{r}
+compartments <- eDataDRF::environ_compartments_sub_vocabulary() |>
+  enframe() |>
+  unnest(value) |>
+  rename(
+    environmental_compartment = name,
+    environmental_compartment_sub = value
+  )
+
+compartments
+```
+
+Actually, this gives us a decent opportunity - really as data tables these vocab should generally be stored as R objects, not R functions (although it doesn't really matter). But if we want to re-version it, we can keep the functions but replace the internals with (in some cases filtered/modified) calls on the underlying data schema. I think. 
+
+If we're going to write `compartments` to the database, I'd like it to have a comments column. 
+
+```{r}
+compartments_comments <- tibble::tribble(
+  ~environmental_compartment , ~environmental_compartment_sub     , ~definition                                                                   ,
+  "Aquatic"                  , "Freshwater"                       , "Surface freshwater in liquid state, with little to no salt present."         ,
+  "Aquatic"                  , "Marine/Salt Water"                , "Surface saline water, open seas and oceans."                                 ,
+  "Aquatic"                  , "Brackish/Transitional Water"      , "Partially saline surface water: estuaries, mangroves, brackish water."       ,
+  "Aquatic"                  , "Groundwater"                      , "Groundwater and aquifers."                                                   ,
+  "Aquatic"                  , "Wastewater"                       , "Highly contaminated water (any salinity)"                                    ,
+  "Aquatic"                  , "Liquid Growth Medium"             , "Artificial media created for the culturing of organisms"                     ,
+  "Aquatic"                  , "Rainwater"                        , "Liquid precipitation intercepted before substantial contact with the ground" ,
+  "Aquatic"                  , "Stormwater"                       , "Liquid precipitation after substantial contact with ground, runoff, etc."    ,
+  "Aquatic"                  , "Leachate"                         , "Liquid leachate from landfills, etc."                                        ,
+  "Aquatic"                  , "Aquatic Sediment"                 , "Sediment layers from aquatic systems (regardless of salinity)"               ,
+  "Aquatic"                  , "Porewater"                        , "Interstitial water in sediment or soil pores"                                ,
+  "Aquatic"                  , "Sludge"                           , "Semi-solid mixture of particles and liquid"                                  ,
+  "Aquatic"                  , "Snow/Ice"                         , "Frozen or partially melted water"                                            ,
+  "Atmospheric"              , "Indoor Air"                       , "Air sampled from indoors."                                                   ,
+  "Atmospheric"              , "Outdoor Air"                      , "Air sampled from outdoors"                                                   ,
+  "Terrestrial"              , "Terrestrial Biological Residue"   , "Biological residue, e.g. faeces, carrion"                                    ,
+  "Terrestrial"              , "Soil H Horizon (Peat)"            , "Water-saturated, partly decayed organic soils, e.g. peat"                    ,
+  "Terrestrial"              , "Soil O Horizon (Organic)"         , "Drier organic soils"                                                         ,
+  "Terrestrial"              , "Soil A Horizon (Topsoil)"         , "Mineral soils formed at surface or below O horizon."                         ,
+  "Terrestrial"              , "Soil E Horizon (Mineral)"         , "Sand/silt-based mineral soils below O-horizon"                               ,
+  "Terrestrial"              , "Soil S Horizon (Mineral)"         , "Non-horizon mistakenly added. Candidate for removal."                        ,
+  "Terrestrial"              , "Soil C Horizon (Parent Material)" , "(Un)weathered layer of parent mineral material above bedrock"                ,
+  "Terrestrial"              , "Soil R Horizon (Bedrock)"         , "Solid, parent rock."                                                         ,
+  "Biota"                    , "Biota, Terrestrial"               , "Organisms that reproduce on land (inc. aquatic mammals such as seals)"       ,
+  "Biota"                    , "Biota, Aquatic"                   , "Organisms that reproduce in water (inc. amphibians)"                         ,
+  "Biota"                    , "Biota, Atmospheric"               , "Organisms that reproduce in air (e.g. aeroplankton but not birds)"           ,
+  "Biota"                    , "Biota, Other"                     , "Other organisms not terrestrial, aquatic, or atmospheric."
+)
+```
+
+Claude Code offers some input on how to approach this. I'm going to go through it to make sure I understand it.
+
+> Recommendation 1: Store the vocabulary as a plain file in git
+
+This (mostly) makes sense, albeit we may run into issues with the larger files that I prefer to keep as Parquet for reasons of size. But we can store *most* of the vocabulary as text files, and it keeps things FAIR and open and very easy to version. 
+
+> Recommendation 2: Add a dedicated schema for reference/vocab tables, and control who can edit these.
+
+This seems very sensible but also not super needed. We only have one login for the database anyway! But maybe it'd make sense to have a separate schema for reference tables anyway so it's clearer what's what.
+
+> Recommendation 3: Use a text code rather than a numeric serial number as the primary key of the compartments.
+
+This is reasonable. We've seen issues with serial keys in the past, and we could just use `compartment-subcompartment` without fear of anything colliding.
+
+> Recommendation 4: Never delete terms, deprecate them.
+
+Sensible. We can use a boolean `deprecated` column, as well as `deprecated_at` and `replaced_by` (an internal FK) to track this.
+
+> Recommendation 5: Enforce with foreign keys, not CHECK.
+
+I don't know enough about `CHECK` to understand this! But it seems reasonable. We won't actually be implementing this yet, as we're only adding vocab for the app for now (and the postgres DB doesn't have any constraints in place anyway). 
+
+> Recommendation 6: Optionally: add source/provenance columns. 
+
+This isn't so relevant for compartments but would be very sensible for e.g. tissue and other stuff with mature ontologies.
+
+> Recommendation 7: Annotate with `COMMENT ON`
+
+Agreed. Can auto-generate from whatever comments/definitions we include in the source tables.
+
+> Recommendation 8: Version at three levels: schema changes, a version table for different vocabs, and... "loads should be idempotent".
+
+This is undoubtedly wise but is also almost certainly too much for who we are and what we're trying to do.
+
+> Recommendation 9: R tests check data integrity.
+
+Cheap and sensible.
+
+## Next Steps
+
+We still end up with an issue here - how is it useful to define these tables as e.g. Yaml in the package, write them to the database, and then read them from the Db for the app (when the app will also have local access to the tables, right there, in the package). *Buuut*, the job is "hook the app up to the Db", not "make things make sense." So we will take a stab at it anyway.
+
+We have now a yaml file of compartments/subcompartments that we can - in theory - upload to RADB. 
+
+
+```{r}
+library(yaml)
+compartments <- read_yaml(
+  "../eDataDRF/inst/extdata/environmental_compartment_vocab.yaml"
+) # TODO: Better file path
+
+sub_compartments <- read_yaml(
+  "../eDataDRF/inst/extdata/environmental_compartment_sub_vocab.yaml"
+)
+
+site_feature <- read_yaml(
+  "../eDataDRF/inst/extdata/site_geographic_feature_vocab.yaml"
+)
+
+site_feature_sub <- read_yaml(
+  "../eDataDRF/inst/extdata/site_geographic_feature_sub_vocab.yaml"
+)
+
+measured_category <- read_yaml(
+  "../eDataDRF/inst/extdata/measured_category_vocab.yaml"
+)
+parameter_type <- read_yaml(
+  "../eDataDRF/inst/extdata/parameter_type_vocab.yaml"
+)
+
+tables <- list(compartments, sub_compartments)
+
+yaml_to_postgres <- function(conn, table_yaml_object) {
+  vocab_table <- table_yaml_object$vocabulary |> bind_rows(.id = "row_id")
+  table_schema <- table_yaml_object$metadata$table_schema
+  table_name <- table_yaml_object$metadata$table_name
+  table_desc <- table_yaml_object$metadata$table_description
+  table_last_update <- table_yaml_object$metadata$last_updated
+  table_author <- table_yaml_object$metadata$updated_by
+
+  dbExecute(
+    conn,
+    glue_sql(.con = conn, "CREATE SCHEMA IF NOT EXISTS {`table_schema`};")
+  )
+
+  dbWriteTable(
+    conn = conn,
+    name = Id(schema = table_schema, table = table_name),
+    value = vocab_table,
+    overwrite = TRUE # TODO: Disable before final
+  )
+
+  desc <- glue("{table_desc} Updated {table_last_update} by {table_author}.")
+
+  dbExecute(
+    conn,
+    statement = glue_sql(
+      .con = conn,
+      "COMMENT ON TABLE {`tablename`} IS {desc};"
+    )
+  )
+}
+
+yaml_to_postgres(conn = con_local, compartments)
+yaml_to_postgres(conn = con_local, sub_compartments)
+yaml_to_postgres(conn = con_local, site_feature)
+yaml_to_postgres(conn = con_local, site_feature_sub)
+yaml_to_postgres(conn = con_local, measured_category)
+yaml_to_postgres(conn = con_local, parameter_type) # not in the app yet
+
+
+dbGetQuery(
+  con_local,
+  "SELECT obj_description('public.environmental_compartment_vocab'::regclass);"
+)
+
+vocab_schema <- DBI::dbListObjects(con_local, Id(schema = "vocab"))
+```
+
+The above is a bit stupid, because rather than affirmatively declaring our variable types we just let Postgres guess from the dataframe column types. If we were making a proper SQL schema, we would assign everything there. But we're not, so this will do for the time being. 
