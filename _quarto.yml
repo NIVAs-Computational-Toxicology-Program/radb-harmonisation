@@ -12,6 +12,7 @@ toc-depth: 3
 toc-expand: 3
 execute: 
   cache: true
+code-fold: true
 
 website:
   navbar:
@@ -23,3 +24,4 @@ website:
       - radb-environmental-con.qmd
       - radb-sites.qmd
       - radb-user-ref.qmd
+      - radb-tissue.qmd

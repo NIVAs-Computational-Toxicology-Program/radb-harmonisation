@@ -1,0 +1,1294 @@
+---
+title: "RADB tissue_ontology"
+execute:
+  error: false
+html:
+  page-layout: full
+---
+
+
+::: {.callout-note title="In Brief"}
+
+Exploration of RADB's `tissue_ontology`, harmonisation with UBERON/BTO, removal of invalid/irrelevant levels. Documented and saved to parquet below.
+
+:::
+
+
+```{r}
+#| label: setup
+#| echo: false
+#| output: false
+library(DBI)
+library(tidyverse)
+library(glue)
+library(here)
+library(knitr)
+library(htmltools)
+
+here::i_am("radb-tissue.qmd")
+
+# requres RPostgres to be built + installed
+# which in turn requres PSQL to be installed
+
+# read in project-specific renviron
+readRenviron(here::here(".Renviron"))
+
+# Check renviron variables exist
+pg_sysenv <- Sys.getenv(c(
+  "PGHOST",
+  "PGPORT",
+  "PGDATABASE",
+  "PGUSER",
+  "PGPASSWORD"
+))
+
+# check all exist
+stopifnot(!("" %in% pg_sysenv))
+# assign in environment
+list2env(as.list(pg_sysenv), envir = globalenv())
+
+con <- dbConnect(
+  RPostgres::Postgres(),
+  dbname = PGDATABASE,
+  host = PGHOST,
+  port = PGPORT,
+  user = PGUSER,
+  password = PGPASSWORD
+)
+
+set.seed(123)
+
+brenda_tissue_ontology <- read_csv(
+  here::here("data", "raw", "BTO.csv"),
+  guess_max = 7000,
+  show_col_types = FALSE
+) |>
+  filter(!Obsolete) |>
+  mutate(
+    # make IDs consistent with : formatting used in tissue_ontology
+    short_id = str_extract(`Class ID`, "BTO_[0-9]{7}$") |> str_replace("_", ":")
+  )
+
+uberon_parquet <- nanoparquet::read_parquet(
+  here("data/processed/uberon_processed.parquet")
+) |>
+  mutate(
+    uberon_id_short = str_extract(id, "UBERON_[0-9]{7}") |>
+      str_replace("_", ":")
+  ) |>
+  filter(!coalesce(deprecated, FALSE))
+
+## Functions ##
+sample_n_safe <- function(x, n) {
+  x_unique <- unique(x)
+  x_unique[sample.int(length(x_unique), min(n, length(x_unique)))]
+}
+
+kable_abbreviate <- function(x, n, ...) {
+  table <- slice_head(x, n = n) |> knitr::kable(...)
+  nrows <- nrow(x)
+  print(table)
+  if (nrows > n) {
+    print(glue("\n\n*and {nrows - n} more rows*"))
+  }
+}
+
+kable_glimpse <- function(x, n = 20, width = 40) {
+  summary <- tibble(
+    name = names(x),
+    type = vapply(x, \(col) class(col)[1], character(1)),
+    n_na = vapply(x, \(col) sum(is.na(col)), integer(1)),
+    n_distinct = vapply(x, n_distinct, integer(1)),
+    examples = vapply(
+      x,
+      \(col) {
+        sample_n_safe(col[!is.na(col)], n) |>
+          as.character() |>
+          # \r escape in some comments needs to be removed
+          str_replace_all(pattern = "\\r\\n", replacement = "") |>
+          str_trunc(width) |>
+          str_flatten_comma()
+      },
+      character(1)
+    )
+  )
+  cat(glue("{ncol(x)} cols x {nrow(x)} rows\n\n"))
+  print(knitr::kable(summary))
+}
+```
+
+# `tissue_ontology`
+
+```{r}
+#| label: load-tables
+read_or_write_parquet <- function(con, table_name, file_name) {
+  if (!file.exists(file_name)) {
+    table <- dbGetQuery(
+      con,
+      glue::glue("SELECT * FROM {table_name};")
+    )
+    nanoparquet::write_parquet(
+      table,
+      file_name
+    )
+  } else {
+    table <- nanoparquet::read_parquet(
+      file_name
+    )
+  }
+  table
+}
+
+tissue_ontology <- read_or_write_parquet(
+  con,
+  "tissue_ontology",
+  here::here("data", "tissue_ontology.parquet")
+)
+
+cell_ontology <- read_or_write_parquet(
+  con,
+  "cell_ontology",
+  here::here("data", "cell_ontology.parquet")
+)
+```
+
+Tissue ontology is in an interesting place:
+
+- Two mature tissue ontologies exist, UBERON and BTO, although the scoping and level-of-detail of both of these is less than ideal
+- The `tissue_ontology` table in RADB represents a fairly mature set of tissues for qData entry (c.f. KET), but there are inconsistencies:
+  - Tissues have a BTO *or* UBERON ID (or none at all), but never both
+  - No descriptions are included with tissues
+  - Some BTO IDs are miscopied (BTO:0000042)
+
+Our ideal harmonisation of this table:
+
+1.  Doesn't require any migration of existing vocab lookups
+2.  Describes any filtering or other manipulation performed on the original ontologies
+3.  Adds a description column
+4.  Includes BTO and UBERON codes for each tissue, where they exist
+
+To ensure we correctly address #1, we need to find each db table where the tissue ontology is used:
+
+```{r}
+#| label: tissue-tables
+#| results: asis
+tissue_tables <- dbGetQuery(
+  con,
+  "SELECT table_schema, table_name, column_name, data_type
+FROM information_schema.columns
+WHERE column_name ILIKE '%tissue%'
+  AND table_schema NOT IN ('information_schema', 'pg_catalog')
+ORDER BY table_schema, table_name;
+"
+)
+
+tissue_tables |> kable()
+
+dbDisconnect(con)
+
+```
+
+There are five tables that contain columns which contain the string "tissue". We already know about `environmental_con` and `tissue_ontology`, but let's inspect the others:
+
+## Cell Ontology
+
+I'm uncertain of the provenance of the Cell Ontology. I had assumed it was based on [Cell Ontology](https://bioportal.bioontology.org/ontologies/CL), the online resource, but it doesn't apear to be. Perhaps it is the cellular information from UBERON
+
+```{r}
+#| label: cell-ontology-head
+#| results: asis
+cell_ontology |> kable_abbreviate(n = 30)
+```
+
+We can take a closer look at the species coverage to check:
+
+```{r}
+#| label: cell-ontology-species
+#| results: asis
+cell_ontology |>
+  count(cell_source_organism, sort = TRUE) |>
+  kable_abbreviate(n = 30)
+```
+
+This is almost entirely animals (largely vertebrates) but appears to also include some *E. coli* cells.
+
+The `cell_source_tissue` column might be expected to be a foreign key to the tissue ontology. We can check:
+
+```{r}
+#| label: cell-tissue-fk
+#| results: asis
+cell_ontology |>
+  filter(cell_source_tissue %notin% tissue_ontology$tissue_name) |>
+  kable_abbreviate(n = 30)
+
+```
+
+Many of the tissues in `cell_ontology` are not matched by tissues in `tissue_ontology`. This is potentially a problem (depending on how the tables are expected to be used), but it does mean we can (theoretically) change tissue names in `tissue_ontology` without breaking anything.
+
+## qData
+
+The table `user_effect_data` includes both a `tissue_name` and `tissue_id` column:
+
+```{r}
+#| label: user-effect-data
+#| results: asis
+user_effect_data <- read_or_write_parquet(
+  con,
+  "user_effect_data",
+  here::here("data", "user_effect_data.parquet")
+)
+
+user_effect_data |> kable_glimpse()
+```
+
+A relatively small number of tissues are actually represented in the recorded data:
+
+```{r}
+#| label: user-effect-tissues
+#| results: asis
+user_effect_data |> group_by(tissue_id, tissue) |> reframe(n = n()) |> kable()
+```
+
+Do these IDs correctly correspond to an ID in the tissue ontology?
+
+```{r}
+#| label: user-effect-id-check
+#| results: asis
+tissue_ontology |> filter(tissue_id %in% c(-2, -1, 221, 222)) |> kable()
+```
+
+Yes. Therefore, it is important to keep the `tissue_id` and `tissue_name` unchanged as they will presumably used to construct a foreign key relationship between these tables in the future.
+
+# Harmonisation with Brenda Tissue Ontology
+
+We have downloaded a fresh copy of the Brenda Tissue Ontology (https://bioportal.bioontology.org/ontologies/BTO, releases/2021-10-26, not included in repo due to size).
+
+```{r}
+#| label: bto-load
+#| results: asis
+
+brenda_tissue_ontology |> kable_glimpse()
+```
+
+We will filter to all tissues actually included in `tissue_ontology` - by name (including synonyms) or BRENDA ID
+
+```{r}
+#| label: bto-filter
+#| results: asis
+tissue_ontology_names <- pull(tissue_ontology, tissue_name) |> unique()
+tissue_ontology_names_regex <- paste0(
+  "(",
+  paste0(tissue_ontology_names, collapse = "|"),
+  ")"
+)
+tissue_ontology_brenda_ids <- pull(tissue_ontology, brenda_id) |> unique()
+
+length(tissue_ontology_brenda_ids) # how many IDs do we have?
+
+brenda_tissue_ontology_filtered <- brenda_tissue_ontology |>
+  filter(
+    str_to_lower(`Preferred Label`) %in%
+      str_to_lower(tissue_ontology_names) |
+      short_id %in% tissue_ontology_brenda_ids |
+      str_detect(string = Synonyms, pattern = tissue_ontology_names_regex)
+  )
+
+brenda_tissue_ontology_filtered |> kable_glimpse()
+```
+
+This looks encouraging - 485 tissues in the BTO match `tissue_ontology`. As there are only 115 unique BRENDA IDs in `tissue_ontology`, this is better than expected. Let's visually inspect to see if there are any entries that weren't caught by name but were caught by synoynm:
+
+```{r}
+#| label: bto-synonym-inspect
+#| results: asis
+brenda_tissue_ontology_filtered |>
+  filter(
+    !str_to_lower(`Preferred Label`) %in%
+      str_to_lower(tissue_ontology_names) &
+      short_id %notin% tissue_ontology_brenda_ids
+  ) |>
+  select(short_id, `Preferred Label`, Definitions, Synonyms) |>
+  kable_abbreviate(n = 20)
+```
+
+We can then join a reduced version of the BRENDA ontology to our `tissue_ontology`:
+
+```{r}
+#| label: bto-reduced-name-match
+brenda_tissue_ontology_reduced <- brenda_tissue_ontology_filtered |>
+  select(short_id, `Preferred Label`, Definitions, Synonyms) |>
+  mutate(name_key = str_to_lower(`Preferred Label`))
+
+synonym_lookup <- brenda_tissue_ontology_reduced |>
+  separate_longer_delim(Synonyms, delim = "|") |>
+  mutate(synonym_key = str_to_lower(str_squish(Synonyms))) |>
+  distinct(synonym_key, .keep_all = TRUE) |> # first match wins; one row per synonym
+  select(synonym_key, matched_name_key = name_key) |>
+  filter(!is.na(synonym_key))
+
+tissue_ontology_name_match <- tissue_ontology |>
+  mutate(name_key = str_to_lower(tissue_name)) |>
+  filter(
+    name_key %in% brenda_tissue_ontology_reduced$name_key
+  )
+
+# prefer joining by name to joining by ID, as we know BTO:0000042 is incorrectly replicated in tissue_taxonomy
+tissue_ontology_name_match_join <- left_join(
+  tissue_ontology_name_match,
+  brenda_tissue_ontology_reduced,
+  by = join_by(name_key)
+) |>
+  mutate(bto_joined_by = "name")
+```
+
+Then synonym:
+
+```{r}
+#| label: bto-synonym-match
+#| results: asis
+tissue_ontology_synoynm_match <- anti_join(
+  tissue_ontology,
+  tissue_ontology_name_match,
+  by = join_by(tissue_id, uberon_id, tissue_name, brenda_id, rnum)
+) |>
+  mutate(name_key = str_to_lower(tissue_name))
+
+tissue_ontology_synoynm_match_join <- left_join(
+  tissue_ontology_synoynm_match,
+  synonym_lookup,
+  by = join_by(name_key == synonym_key)
+) |>
+  filter(!is.na(matched_name_key)) |>
+  left_join(
+    brenda_tissue_ontology_reduced,
+    join_by(matched_name_key == name_key)
+  ) |>
+  mutate(bto_joined_by = "synonym")
+
+tissue_ontology_synoynm_match_join |> kable_abbreviate(n = 30)
+```
+
+This is a relatively limited match, as we only catch cases where `tissue_name` is exactly equal to a `Synonynm` in BRENDA.
+
+Finally, we can also attempt to match by ID. We place less importance on ID-based matching, because we know there are invalid IDs in `tissue_ontology`.
+
+```{r}
+#| label: bto-id-match
+#| results: asis
+tissue_ontology_id_match <- anti_join(
+  tissue_ontology,
+  tissue_ontology_name_match,
+  by = join_by(tissue_id, uberon_id, tissue_name, brenda_id, rnum)
+) |>
+  anti_join(
+    tissue_ontology_synoynm_match_join,
+    by = join_by(tissue_id, uberon_id, tissue_name, brenda_id, rnum)
+  ) |>
+  filter(!is.na(brenda_id))
+
+tissue_ontology_id_match |> kable()
+```
+
+Of the 758 tissues in the ontology, 485 have a direct name match in BTO, 21 have a synonym match, and 252 have no name match or valid Brenda ID, meaning that we're unable to use the IDs for matching. However, we can check the IDs we do have:
+
+```{r}
+#| label: bto-annotate
+tissue_ontology_annotated_brenda <-
+  bind_rows(
+    tissue_ontology_synoynm_match_join,
+    tissue_ontology_name_match_join
+  )
+```
+
+Let's take a quick look at the result. Firstly, are there any rows where we have different IDs?
+
+```{r}
+#| label: bto-id-diff
+tissue_ontology_annotated_brenda |>
+  filter(brenda_id != short_id) |>
+  count(brenda_id, sort = TRUE)
+```
+
+Yes, but these are the 93 cases of `BTO:0000042` being copied.
+
+Are there any rows where we have different names?
+
+```{r}
+#| label: bto-name-diff
+#| results: asis
+tissue_ontology_annotated_brenda |>
+  filter(name_key != matched_name_key) |>
+  select(tissue_name, matched_name_key, Definitions) |>
+  kable_abbreviate(
+    n = 30,
+    col.names = c("RADB Name", "BTO Name", "BTO Definition")
+  )
+```
+
+Yes. In the majority of these cases the two entities seem to correspond to each other, and since they are exclusively based on synonyms, we would expect them to be correct. However, they would benefit from expert review.
+
+# Harmonisation with UBERON
+
+UBERON is not made available as a table, so it requires slightly more pre-processing. This is performed in `data/raw/etl-uberon.R`.
+
+```{r}
+#| label: uberon-id-match
+#| results: asis
+tissue_ontology_uberon_id <- tissue_ontology |> filter(!is.na(uberon_id))
+
+uberon_no_synonyms <- uberon_parquet |>
+  select(uberon_id_short, lbl, description_uberon) |>
+  distinct()
+
+# any reason not to use uberon_id as a key?
+any(duplicated(tissue_ontology_uberon_id$uberon_id))
+# are all UBERON ID in tissue_ontology also in the dataset?
+all(tissue_ontology_uberon_id$uberon_id %in% uberon_no_synonyms$uberon_id_short)
+
+tissue_ontology_uberon_joined_id <- left_join(
+  tissue_ontology_uberon_id,
+  uberon_no_synonyms,
+  by = join_by(uberon_id == uberon_id_short),
+  na_matches = "never",
+  multiple = "first",
+  keep = TRUE
+) |>
+  mutate(uberon_joined_by = "id")
+
+# check no rows were dropped or added
+stopifnot(
+  nrow(tissue_ontology_uberon_joined_id) == nrow(tissue_ontology_uberon_id)
+)
+
+# then remove non-matches manually
+tissue_ontology_uberon_joined_id_noNA <- tissue_ontology_uberon_joined_id |>
+  filter(!is.na(lbl))
+
+tissue_ontology_uberon_joined_id_noNA |>
+  kable_abbreviate(n = 30)
+```
+
+We know that there are some `uberon_id` from `tissue_ontology` which apparently aren't in `uberon_parquet`, so let's take a look at these:
+
+We can see that apart from one misformed uberon_id (`UBERON:000437`), most of these appear to be valid. However, if we search UBERON for a properly formed example (`UBERON:3010752`), there are [no results](https://www.ebi.ac.uk/ols4/search?q=UBERON%3A3010752&ontology=uberon). In some cases (e.g. `UBERON:3010752`/`Lobe`) there's no evidence the value exists in UBERON. In others (e.g. `UBERON:0003000`/`Intermediate filament`), the named tissue exists as a [imported class](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FGO_0005882) from the Gene Ontology.
+
+We can attempt to join these entries with invalid IDs by name:
+
+```{r}
+#| label: uberon-key-check
+#| results: asis
+# check key integrity
+stopifnot(!any(duplicated(uberon_no_synonyms$lbl)))
+# uberon_no_synonyms |> filter(duplicated(lbl)) # inspect duplicates
+
+# only tissues not already joined by ID
+tissue_ontology_uberon_unjoined_id <- anti_join(
+  tissue_ontology,
+  tissue_ontology_uberon_joined_id_noNA,
+  by = join_by(tissue_id)
+) |>
+  mutate(name_key = str_to_lower(tissue_name))
+
+tissue_ontology_uberon_joined_name <- left_join(
+  tissue_ontology_uberon_unjoined_id,
+  uberon_no_synonyms,
+  by = join_by(name_key == lbl),
+  keep = TRUE
+) |>
+  mutate(uberon_joined_by = "name") |>
+  filter(!is.na(uberon_id_short))
+
+tissue_ontology_uberon_joined_name |>
+  kable_abbreviate(n = 30)
+```
+
+Joining by name lets us add 46 additional entries.
+
+```{r}
+#| label: uberon-synonyms
+#| results: asis
+uberon_synonyms <- uberon_parquet |>
+  select(uberon_id_short, lbl, description_uberon, pred, val, xrefs) |>
+  mutate(is_BTO_xref = str_detect(xrefs, "BTO")) |>
+  filter(!is.na(val)) |>
+  # if there's multiple synoyms with the same val but one of them is BTO, take the BTO
+  # otherwise order doesn't matter
+  group_by(uberon_id_short, val) |>
+  arrange(is_BTO_xref) |>
+  slice_head(n = 1) |>
+  ungroup()
+
+
+# only tissues not already joined by ID or name
+tissue_ontology_uberon_unjoined_name <- tissue_ontology_uberon_unjoined_id |>
+  anti_join(
+    tissue_ontology_uberon_joined_name,
+    by = join_by(tissue_id)
+  ) |>
+  mutate(name_key = str_to_lower(tissue_name))
+
+tissue_ontology_uberon_joined_synonym <- left_join(
+  tissue_ontology_uberon_unjoined_name,
+  uberon_synonyms,
+  by = join_by(name_key == val),
+  keep = TRUE
+) |>
+  mutate(uberon_joined_by = "synonym") |>
+  filter(!is.na(lbl))
+
+tissue_ontology_uberon_joined_synonym |>
+  kable_abbreviate(n = 30)
+
+# note that rows may be doubled due to synonym collisions (e.g. both "digestive tract" and "lower digestive tract" have synonym "gut")
+```
+
+Synonym matching permits us to link up a further 15 entries, although we can note that this presents some issues of its own: `Gut` is joined to both `digestive tract` and `lower digestive tract`.
+
+Bringing all three sets of the joined tissue ontology together:
+
+```{r}
+#| label: uberon-annotate
+#| results: asis
+tissue_ontology_annotated_uberon <- bind_rows(
+  tissue_ontology_uberon_joined_id_noNA,
+  tissue_ontology_uberon_joined_name,
+  tissue_ontology_uberon_joined_synonym
+) |>
+  mutate(name_key = str_to_lower(tissue_name))
+
+tissue_ontology_annotated_uberon |>
+  filter(lbl != name_key, uberon_joined_by != "id") |>
+  kable_abbreviate(n = 30)
+```
+
+We can see above that there are a handful of cases where matching UBERON synonym to tissue_ontology tissue name has resulted in mismatches between tisue_ontology name and UBERON tissue name (unsurprisingly). However, these all look reasonable, with the possible exception of `lacrimal`, which probably refers to the lacrimal bone (UBERON:0001680) (as the lacrimal gland, under its UK spelling "lachrymal gland" is already included in `tissue_ontology` (UBERON:0001817).
+
+# Reconciling BTO and UBERON Ontologies
+
+We now have the task of joining `tissue_ontology` to both the BTO and UBERON ontologies, and minimising incompatibilities.
+
+As a first step, some UBERON entries include a direct link to a BTO code, or a synonomous BTO code.
+
+```{r}
+#| label: uberon-has-bto
+#| results: asis
+uberon_has_bto <- uberon_synonyms |>
+  ungroup() |>
+  filter(is_BTO_xref) |>
+  bind_rows(filter(uberon_parquet, str_detect(xref_base, "BTO"))) |>
+  mutate(
+    bto_xref = case_when(
+      !is.na(xref_base) & str_detect(xref_base, "BTO") ~ xref_base,
+      is_BTO_xref ~ xrefs
+    ),
+    bto_source = case_when(
+      !is.na(xref_base) & str_detect(xref_base, "BTO") ~ "base_xref",
+      is_BTO_xref ~ pred
+    )
+  ) |>
+  select(id, lbl, bto_xref, bto_source)
+
+uberon_has_bto |> kable_abbreviate(n = 20)
+```
+
+We start by joining the BTO and UBERON-annotated versions of `tissue-ontology` together on their internal RADB ID:
+
+```{r}
+#| label: join-bto-uberon
+#| results: asis
+tissue_ontology_annotated_uberon_reduced <- tissue_ontology_annotated_uberon |>
+  mutate(
+    tissue_id,
+    uberon_id,
+    tissue_name,
+    brenda_id,
+    rnum,
+    description_uberon,
+    id_uberon = uberon_id_short,
+    name_uberon = lbl,
+    syn_val_uberon = val,
+    syn_pred_uberon = pred,
+    xrefs_pred_uberon = xrefs,
+    uberon_joined_by,
+    .keep = "none"
+  )
+
+tissue_ontology_annotated_brenda_reduced <-
+  tissue_ontology_annotated_brenda |>
+  mutate(
+    tissue_id,
+    uberon_id,
+    tissue_name,
+    brenda_id,
+    rnum,
+    description_bto = Definitions,
+    name_bto = `Preferred Label`,
+    id_bto = short_id,
+    syn_bto = Synonyms,
+    bto_joined_by,
+    .keep = "none"
+  )
+
+tissue_ontology_annotated_both <- full_join(
+  tissue_ontology_annotated_uberon_reduced,
+  tissue_ontology_annotated_brenda_reduced,
+  by = join_by(tissue_id, uberon_id, tissue_name, brenda_id, rnum)
+)
+
+tissue_ontology_annotated_both |> kable_glimpse(n = 20)
+```
+
+We can now start to validate the output.
+
+## Inconsistent Names
+
+Show name inconsistencies:
+
+```{r}
+#| label: name-inconsistencies
+#| results: asis
+tissue_ontology_annotated_both_name_issue <- tissue_ontology_annotated_both |>
+  filter(
+    str_to_lower(tissue_name) != str_to_lower(name_uberon) |
+      str_to_lower(tissue_name) != str_to_lower(name_bto)
+  ) |>
+  select(
+    tissue_id,
+    uberon_id,
+    tissue_name,
+    brenda_id,
+    rnum,
+    name_uberon,
+    bto_joined_by,
+    id_uberon,
+    name_bto,
+    id_bto,
+    uberon_joined_by
+  )
+
+tissue_ontology_annotated_both_name_issue |>
+  kable()
+```
+
+We will address these sequentially:
+
+*717 - Plasma* Clearly synonymous. No issues.
+
+*739 - Purkinje fiber* Clearly synonymous. No issues.
+
+*750 - Respiratory tract* UBERON treats the [respiratory tract](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0000065) as part of the respiratory system, while BTO [uses the terms synonymously](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000203). We will retain the original tissue name and keep the mapping to BTO's respiratory tract, as the systems are conceptually near-identical.
+
+*761 - Salivary gland* Clearly synonymous.
+
+*770 - Seminal fluid* Clearly synonymous.
+
+*783 - Skeleton* In both cases defined as bones and cartilage, so no issues.
+
+*803 - Striatum* Identified as the [corpus striatum](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0001311) in BTO (with striatum as a synonym) and the [striatum](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0002435) in UBERON (with corupus striatum as a synonym), thus no issues.
+
+*806 - Sublingual* - According to UBERON the code 2001275 identifies the [sublingual bone](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_2001275), which is imported from the `teleost_anatomy` ontology and does not define synonyms. No obvious equivalent was found in BTO (based on naming).
+
+*808 - Submaxillary gland* - [UBERON:0002520](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0002520) identifies "submaxillary glands" as an older name for these glands, while BTO uses the term [submandibular gland](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0001316) (synonyms: submandibular salivary gland, submaxillary gland).
+
+*826 Temporal cortex* - UBERON's [temporal cortex](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0016538) is "located in the temporal lobe", which has its [own entry](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001871?lang=en). However, BTO treats the two terms [as synonymous](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0001355?lang=en). As `tissue_ontology` already includes both `Temporal cortex` and `Temporal lobe`, the BTO key will be removed from `Temporal cortex`. (TODO)
+
+*832 Thigh* - UBERON:000376 is known by the primary name "[hindlimb stylopod](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0000376)", with thigh as a synonym. However, thigh is the more immediately comprehensible of the synonyms and there seems to be no reason not to retain it.
+
+*833 Thigh muscle* - As above.
+
+872 Uveal tract - Identified as the [uvea](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001768?lang=en) in UBERON, with uvea a synonym, which represents "The pigmented middle of the three concentric layers that make up an eye, consisting of the iris, ciliary body and choroid". However, in BTO these tissues are [direct children of the eye](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000439?lang=en). This distinction is probably unimportant for the scope of RADB.
+
+896 Yolk - Clearly synonymous.
+
+293 Abdominal cavity. BTO identifies the [abdomen](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000020) as "The part of the body between the thorax and the pelvis; also: the cavity of this part of the trunk containing the chief viscera". Although this is not a one-to-one correspondence between the entities, they are sufficiently close to retain this mapping.
+
+323 Atrioventricular bundle - UBERON uses the primary name [bundle of His](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0002353) (synonym atrioventricular bundle). BTO identifies only the [atrioventricular node](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0005689?lang=en), but as the definition for the bundle of His states "A part of the His-Purkinje system that transmits signals from the AV node to the cardiac Purkinje fibers\[GO\].", it is assumed that these are not synonymous.
+
+397 Cerebrum - UBERON uses the primary name [telencephalon](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001893) (syn: cerebrum, endbrain); this is also [found in BTO](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000239?lang=en) (syn: cerebrum). Thus BTO_0000239 is added as a BTO equivalent (TODO).
+
+402 Chest - UBERON's [chest](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001443) (syn thorax) is implicitly mammalian, while BTO's [thorax](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0001368) (syn chest) also covers arthropods. `tissue_ontology` has a `Thorax` tissue (`837`) without a UBERON or BTO key. Thus is it recommended that both `Chest` and `Thorax` be retained as separate tissues, keyed to UBERON's chest and BTO's thorax respectively. (TODO)
+
+408 Circulatory system - UBERON's [circulatory system](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001009) is more broadly defined than BTO's [cardiovascular system](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000088) (syn: circulatory system), which explicitly mentions the heart. Given the scope of RADB, retaining the name circulatory system is preferable, but it seems acceptable to keep the reference to BTO.
+
+436 DEL - UBERON's [deep cell layer (gastrulation)](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_2000711) has the advantage over the existing name of spelling out the acronym. BTO does not appear to have an equivalent entity.
+
+484 Female gonad - UBERON's [ovary](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0000992) is clearly equivalent to the female gonad. BTO also uses the term [ovary](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000975) for the entity. TODO: Add BTO ovary.
+
+492 Frontal cortex - UBERON's [frontal cortex](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001870) (syn: cortex of frontal lobe) and BTO's [frontal lobe](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000484) (syn: frontal cortex) are sufficiently close to be treated as synonyms.
+
+494 Gall bladder - Clearly synonymous.
+
+492 Gastric mucosa - Clearly synonymous.
+
+523 Helix - UBERON's [helix of outer ear](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0002488) benefits from a clearer name. BTO identifies ear anatomy only to the [outer ear](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0002100) level, which is likely insufficiently specific.
+
+544 Insula - [UBERON's insula](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0002022) identifies the insular cortex as only a narrow synonym. However, BTO's [insular cortex](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0001105) considers insula a synonym. Given the proximity of terms, we will treat them as synonymous.
+
+564 Lachrymal gland - UBERON uses the more common US spelling [lacrimal gland](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001817). BTO defines the [tear gland](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000044) (syn lacrimal gland). I recommend updating the spelling and adding tear gland as the BTO equivalent (TODO).
+
+590 Liver lobe - UBERON terms are clearly synonymous, but BTO doesn't appear to include the liver lobe as an entity.
+
+603 - Lung parenchyma - The lung parenchyma is defined by UBERON as "A parenchyma that is part of a lung.", (parenchmya: [functional rather than structural organ tissue](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0000353?lang=en)). As `tissue_ontology` identifies the `Lung`, `Lung epithelium`, and `Lung parenchyma` separately, the BTO lung should be removed as a synonym from this row. (TODO)
+
+608 - Lymph sac - UBERON includes only the entity [lymph sac of lymph heart](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0034950), without synonyms (it appears to be a frog-specific tissue). No equivalent exists in BTO.
+
+640 - Myelin sheath. UBERON's "[entire_myelin_sheath](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0000347)" may imply child subdivisions, but as these do not appear to exist in UBERON, we can treat the term as synonymous with BTO's [myelin sheath](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000900).
+
+680 - Pallidum - UBERON uses the term [pallidum](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0006514), and BTO [globus pallidus](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0002246) (with pallidum a related synonym). However, UBERON treats the global pallidus as a [separate entity](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001875?lang=en). Thus it is safer to remove the BTO key as an equivalent. (TODO)
+
+688 - Papillary muscle - UBERON uses the primary name [papillary muscle of heart](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0002494) (syn papillary muscle). BTO does not appear to include an equivalent.
+
+693 - Parietal cortex - as with other cortices, BTO treats the term parietal cortex as a related synonym of [parietal lobe](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0001001), while UBERON treats the [parietal lobe](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001872) and [parietal cortex](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0016530?lang=en) as distinct but strongly related entities. As `tissue_ontology` already includes both `Parietal cortex` and `Parietal lobe`, the BTO key will be removed from `Parietal cortex`. (TODO)
+
+22 Gut - Two UBERON entities - the [digestive tract](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001555) and the [lower digestive tract](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0004907) were mapped to this tissue by synonym. Of the two, the digestive tract is more proper and was retained (TODO remove lower digestive tract).
+
+56 Adult - Clearly equivalent, although identification of organism lifestage in tissue should be removed (prefer \`SAMPLE_SPECIES_LIFESTAGE\`). Recommend deprecation (TODO)
+
+58 - Heart - Clearly equivalent, although circulatory organ is more general and should be retained as a synonym.
+
+74 - Trunk - The trunk as an organismal subdivision exists in both [BTO](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0001493) and [UBERON](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0002100) and the matching of elephant trunk is clearly erroneous. However, it should be mentioned that there may be overlap with the `thorax` tissue name. (TODO remove elephant trunk)
+
+79 - Carotid artery - UBERON's [common carotid artery plus branches](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001530) is slightly more clearly defined, although BTO uses the name [carotid artery](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000168). Under the circumstances, the terms can be treated as synonymous.
+
+141 - Juvenile - Terms clearly synonymous, although recommend removal as this data captured by life stage (TODO).
+
+179 - Microvessel - Terms clearly synonymous.
+
+203 - Mussel - Terms clearly synonymous
+
+831 - Thalamus - UBERON includes [dorsal plus ventral thalamus](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001897) (exact syn wider thalamus, broad syn thalamus), while BTO uses the term [thalamus](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0001365) (related syn dorsal thalamus). Without expert knowledge of the brain it is difficult to determine if foreign keys should be retained (TODO).
+
+900 - Bladder - Clearly synonymous, but note that `tissue_ontology` includes `Swim bladder`, `Urinary bladder`, `Gall bladder` and `bladder`. As the latter is ambiguous, it should be deprecated (TODO).
+
+901 - Cervix - It is almost certain that cervix is intended to represent the uterine cervix (although no BTO or UBERON ID is included).
+
+906 - Skin - Terms clearly synonymous. Note that `tissue_ontology` includes `Skin of body`, `Tail skin`, `Zone of skin`, and `skin`; the latter of which is ambiguous and should be deprecated (TODO)
+
+420 - Corpus cavernosum - Terms clearly synonymous
+
+565 - Lacrimal - As above, probably refers to the [lacrimal bone](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001680) (UBERON:0001680) (as the [lacrimal gland](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001817), under its UK spelling "lachrymal gland" is already included in `tissue_ontology` (UBERON:0001817). (TODO)
+
+905 - Prostate - `tissue_ontology` includes both `Prostate gland` and `prostate`. As these almost certainly represent the same tissue, I recommend deprecating `prostate`. TODO
+
+663 - Occipital cortex - As with other lobe/cortex tissues, as these are treated as separate entities in `Tissue_ontology`, the BTO foreign key for `Occipital lobe` will be removed from the `Occipital cortex` entry. TODO
+
+NA - stomach epithelium - Uses the primary name [gastric epithelium](https://www.ebi.ac.uk/ols4/ontologies/bto/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FBTO_0000500) in BTO and [epithelium of stomach](https://www.ebi.ac.uk/ols4/ontologies/uberon/classes/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252FUBERON_0001276) in UBERON. As these are clearly synonymous epithelium of stomach will be added as the UBERON foreign key, and a `tissue_id` assigned.
+
+## Inconsistent Codes
+
+Excluding the rows processed above, 90 rows have the known issue with `BTO:0000042`, while one, (`732`, `Proximal metaphysis`) has an original UBERON ID missing the last digit.
+
+```{r}
+#| label: code-inconsistencies
+#| results: asis
+tissue_ontology_annotated_both |>
+  anti_join(tissue_ontology_annotated_both_name_issue) |>
+  filter(
+    (uberon_id != id_uberon | brenda_id != id_bto)
+  ) |>
+  select(
+    tissue_id,
+    uberon_id,
+    tissue_name,
+    brenda_id,
+    rnum,
+    name_uberon,
+    bto_joined_by,
+    id_uberon,
+    name_bto,
+    id_bto,
+    uberon_joined_by
+  ) |>
+  kable()
+```
+
+We will also check every row has at least one of the new BRENDA/UBERON codes. An empty table indicates that this is the case.
+
+```{r}
+#| label: missing-codes
+#| results: asis
+tissue_ontology_annotated_both |>
+  filter(is.na(id_uberon) & is.na(id_bto)) |>
+  kable()
+```
+
+## Creation of New Table
+
+We will perform the above changes sequentially:
+
+### Rows for removal
+
+```{r}
+#| label: rows-for-removal
+#| results: asis
+rows_for_removal <- tibble(
+  tissue_id = 22,
+  tissue_name = "Gut",
+  name_uberon = "lower digestive tract",
+  justification = "unintentional double-matching of gut to both digestive and lower digestive tract."
+)
+
+kable_abbreviate(rows_for_removal, n = 100)
+```
+
+### BTO keys for removal
+
+```{r}
+#| label: bto-keys-for-removal
+#| results: asis
+bto_keys_for_removal <- tribble(
+  ~tissue_id , ~tissue_name       , ~justification                                                                                         ,
+         826 , "Temporal cortex"  , "BTO treats temporal cortex as synonymous with temporal lobe, which is already its own tissue."        ,
+         693 , "Parietal cortex"  , "BTO's parietal lobe is only a related synonym; Parietal lobe is already its own tissue."              ,
+         603 , "Lung parenchyma"  , "BTO lung is not equivalent; Lung and Lung epithelium are already separate tissues."                   ,
+         680 , "Pallidum"         , "UBERON treats globus pallidus as a separate entity, so the BTO match is unsafe."                      ,
+         663 , "Occipital cortex" , "As with the other cortex/lobe pairs; Occipital lobe is already its own tissue."                       ,
+         293 , "Abdomenal cavity" , "UBERON treats abdomen and abdominal cavity as separate, BTO has only abdomen (syn: abdominal cavity)" ,
+         837 , "Thorax"           , "Remove BTO syn match to keep Chest and Thorax separate tissues."
+)
+
+kable_abbreviate(bto_keys_for_removal, n = 100)
+```
+
+### UBERON keys for removal
+
+```{r}
+#| label: uberon-keys-for-removal
+#| results: asis
+uberon_keys_for_removal <- tribble(
+  ~tissue_id , ~id_uberon , ~justification
+)
+
+kable_abbreviate(uberon_keys_for_removal, n = 100)
+```
+
+### BTO keys for addition
+
+```{r}
+#| label: bto-keys-for-addition
+#| results: asis
+bto_keys_for_addition <- tribble(
+  ~tissue_id , ~id_bto       , ~justification                                                                                                        ,
+         397 , "BTO:0000239" , "Tissue also in BTO as telencephalon with syn cerebrum"                                                               ,
+         484 , "BTO:0000975" , "Appropriate BTO entity for ovary/female gonad"                                                                       ,
+         564 , "BTO:0000044" , "Tear gland is equivalent to UBERON lacrimal gland"                                                                   ,
+         837 , "BTO:0001368" , "Chest and Thorax stay separate: Chest is keyed to UBERON chest, Thorax to BTO thorax (which also covers arthropods)" ,
+          74 , "BTO:0001493" , "BTO trunk replaces the erroneous elephant trunk match"
+)
+
+kable_abbreviate(bto_keys_for_addition, n = 100)
+
+bto_keys_for_addition <- bto_keys_for_addition |>
+  left_join(
+    brenda_tissue_ontology,
+    by = join_by(id_bto == short_id)
+  ) |>
+  mutate(
+    tissue_id,
+    id_bto,
+    name_bto = `Preferred Label`,
+    description_bto = Definitions,
+    syn_bto = Synonyms,
+    bto_joined_by = "manual",
+    .keep = "none"
+  )
+```
+
+### UBERON keys for addition
+
+```{r}
+#| label: uberon-keys-for-addition
+#| results: asis
+uberon_keys_for_addition <- tribble(
+  ~tissue_id , ~id_uberon       , ~justification                                                                        ,
+         565 , "UBERON:0001680" , "Probably the lacrimal bone (the lacrimal gland is already covered by 564). Confirm."
+)
+
+kable_abbreviate(uberon_keys_for_addition, n = 100)
+
+uberon_keys_for_addition <- uberon_keys_for_addition |>
+  left_join(uberon_parquet, by = join_by(id_uberon == uberon_id_short)) |>
+  mutate(
+    tissue_id,
+    id_uberon,
+    name_uberon = lbl,
+    description_uberon,
+    uberon_joined_by = "manual",
+    .keep = "none"
+  )
+```
+
+### Tissues for rename
+
+```{r}
+#| label: tissues-for-rename
+#| results: asis
+tissues_for_rename <- tribble(
+  ~tissue_id , ~tissue_name_new     , ~justification                                              ,
+         564 , "Lacrimal gland"     , "UBERON uses the more common US spelling (UBERON_0001817)." ,
+         904 , "Ovary"              , "Capitalised."                                              ,
+         910 , "Stomach epithelium" , "Capitalised."
+)
+
+kable_abbreviate(tissues_for_rename, n = 100)
+
+tissues_for_rename <- tissues_for_rename |>
+  mutate(tissue_id, tissue_name = tissue_name_new, .keep = "none")
+```
+
+### Tissues for deprecation
+
+```{r}
+#| label: tissues-for-deprecation
+#| results: asis
+tissues_for_deprecation <- tribble(
+  ~tissue_id , ~tissue_name     , ~justification                                                             , ~is_deprecated ,
+          56 , "Adult"          , "Organism life stage is captured by SAMPLE_SPECIES_LIFESTAGE."             , TRUE           ,
+         141 , "Juvenile"       , "Organism life stage is captured by SAMPLE_SPECIES_LIFESTAGE."             , TRUE           ,
+         585 , "Life cycle"     , "Organism life stage is captured by SAMPLE_SPECIES_LIFESTAGE."             , TRUE           ,
+         662 , "Nymph stage"    , "Organism life stage is captured by SAMPLE_SPECIES_LIFESTAGE."             , TRUE           ,
+         845 , "Tip"            , "Very general, potential collision with Shoot tip."                        , TRUE           ,
+         905 , "prostate"       , "Duplicates Prostate gland."                                               , TRUE           ,
+         900 , "bladder"        , "Ambiguous; Swim bladder, Urinary bladder and Gall bladder already exist." , TRUE           ,
+         906 , "skin"           , "Ambiguous; Skin of body, Tail skin and Zone of skin already exist."       , TRUE           ,
+         889 , "Viper venom"    , "Part of 789 snake venom, additional distinction judged unuseful."         , TRUE           ,
+         484 , "Female gonad"   , "Duplicates ovary (904), which is name used by BTO & UBERON"               , TRUE           ,
+          22 , "Gut"            , "Duplicates digestive tract (441), which is name used by BTO & UBERON"     , TRUE           ,
+         901 , "Cervix"         , "Duplicates uterine cervix (868), which is name used by BTO & UBERON"      , TRUE           ,
+         717 , "Plasma"         , "Duplicates blood plasma (48), which is name used by BTO & UBERON"         , TRUE           ,
+         177 , "Pup"            , "Organism life stage is captured by SAMPLE_SPECIES_LIFESTAGE."             , TRUE           ,
+         126 , "Imago stage"    , "Organism life stage is captured by SAMPLE_SPECIES_LIFESTAGE."             , TRUE           ,
+          32 , "Animal"         , "Not a tissue."                                                            , TRUE           ,
+         191 , "Amoeba"         , "Not a tissue."                                                            , TRUE           ,
+          99 , "Ascidian"       , "Not a tissue."                                                            , TRUE           ,
+         155 , "Microsporidian" , "Not a tissue."                                                            , TRUE           ,
+         131 , "Neonate"        , "Not a tissue."                                                            , TRUE           ,
+          65 , "Other source"   , "Not a tissue."                                                            , TRUE           ,
+          76 , "Plant"          , "Not a tissue."                                                            , TRUE
+)
+
+kable_abbreviate(tissues_for_deprecation, n = 100)
+
+stopifnot(!duplicated(tissues_for_deprecation$tissue_id))
+```
+
+### Tissues for addition
+
+```{r}
+#| label: tissues-for-addition
+#| results: asis
+max_id <- max(tissue_ontology_annotated_both$tissue_id, na.rm = TRUE)
+
+tissues_for_addition <- tribble(
+  ~tissue_name         , ~id_uberon       , ~id_bto       , ~justification                                                                                           ,
+  "stomach epithelium" , "UBERON:0001276" , "BTO:0000500" , "Epithelium of stomach (UBERON) and gastric epithelium (BTO) are clearly synonymous; needs a tissue_id."
+)
+
+kable_abbreviate(tissues_for_addition, n = 100)
+
+tissues_for_addition <- tissues_for_addition |>
+  left_join(
+    brenda_tissue_ontology,
+    by = join_by(id_bto == short_id)
+  ) |>
+  left_join(uberon_parquet, by = join_by(id_uberon == uberon_id_short)) |>
+  mutate(
+    tissue_id = max_id + row_number(),
+    tissue_name,
+    id_uberon,
+    name_uberon = lbl,
+    description_uberon,
+    uberon_joined_by = "manual",
+    id_bto,
+    name_bto = `Preferred Label`,
+    description_bto = Definitions,
+    syn_bto = Synonyms,
+    bto_joined_by = "manual",
+    .keep = "none"
+  )
+```
+
+### Applying the edits
+
+```{r}
+#| label: table-edits
+# Undecided, so not recorded yet:
+# 831 Thalamus (retain foreign keys?).
+
+tissue_ontology_annotated_table <- tissue_ontology_annotated_both |>
+  select(-uberon_id, -brenda_id) |>
+  mutate(justification = NA_character_, is_deprecated = FALSE) |>
+  rows_delete(
+    rows_for_removal,
+    by = c("tissue_id", "tissue_name", "name_uberon")
+  ) |>
+  mutate(
+    across(contains("bto"), .fn = \(x) {
+      ifelse(tissue_id %in% bto_keys_for_removal$tissue_id, NA, x)
+    }),
+    across(contains("uberon"), .fn = \(x) {
+      ifelse(tissue_id %in% uberon_keys_for_removal$tissue_id, NA, x)
+    })
+  ) |>
+  rows_update(
+    bto_keys_for_addition,
+    by = "tissue_id"
+  ) |>
+  rows_update(
+    uberon_keys_for_addition,
+    by = "tissue_id"
+  ) |>
+  rows_update(
+    tissues_for_addition,
+    by = "tissue_name"
+  ) |>
+  rows_update(tissues_for_rename, by = "tissue_id") |>
+  rows_update(tissues_for_deprecation, by = "tissue_id")
+```
+
+```{r}
+#| label: table-edit-checks
+# were all deleted rows removed (meaning there should be no duplicated IDs)
+stopifnot(!duplicated(tissue_ontology_annotated_table$tissue_id))
+
+# was all BTO info removed properly?
+all_removed_bto_keys_NA <- all(is.na(
+  tissue_ontology_annotated_table |>
+    filter(
+      tissue_id %in%
+        bto_keys_for_removal$tissue_id &
+        tissue_id %notin% bto_keys_for_addition$tissue_id
+    ) |>
+    select(contains("bto"))
+))
+stopifnot(all_removed_bto_keys_NA)
+
+# was all UBERON info removed properly?
+all_removed_uberon_keys_NA <- all(is.na(
+  tissue_ontology_annotated_table |>
+    filter(
+      tissue_id %in%
+        uberon_keys_for_removal$tissue_id &
+        tissue_id %notin% uberon_keys_for_addition$tissue_id
+    ) |>
+    select(contains("uberon"))
+))
+stopifnot(all_removed_uberon_keys_NA)
+
+# was all BTO info added properly?
+BTO_added_any_NA <- tissue_ontology_annotated_table |>
+  filter(tissue_id %in% bto_keys_for_addition$tissue_id) |>
+  select(bto_joined_by, description_bto, name_bto, id_bto) |>
+  is.na() |>
+  any()
+stopifnot(!BTO_added_any_NA)
+
+# was all UBERON info added properly?
+UBERON_added_any_NA <- tissue_ontology_annotated_table |>
+  filter(tissue_id %in% uberon_keys_for_addition$tissue_id) |>
+  select(uberon_joined_by, description_uberon, name_uberon, id_uberon) |>
+  is.na() |>
+  any()
+stopifnot(!UBERON_added_any_NA)
+
+# do all rows have a unique integer tissue id
+stopifnot(!any(is.na(tissue_ontology_annotated_table$tissue_id))) # not NA
+stopifnot(!any(is.na(as.integer(tissue_ontology_annotated_table$tissue_id)))) # integer
+stopifnot(!duplicated(tissue_ontology_annotated_table$tissue_id)) # unique
+
+# do all rows have a unique name?
+stopifnot(
+  !duplicated(str_to_lower(tissue_ontology_annotated_table$tissue_name))
+)
+
+# are all UBERON & BTO IDs unique
+duplicated_id_uberon <- tissue_ontology_annotated_table |>
+  filter(!is_deprecated) |>
+  group_by(id_uberon) |>
+  filter(n() > 1 & !is.na(id_uberon))
+
+stopifnot(nrow(duplicated_id_uberon) == 0)
+
+# BTO tends to be less specific, so there's some duplication. But this shouldn't be an issue.
+
+# duplicated_id_bto <- tissue_ontology_annotated_table |>
+#   filter(!is_deprecated) |>
+#   group_by(id_bto) |>
+#   filter(n() > 1 & !is.na(id_bto))
+
+# stopifnot(nrow(duplicated_id_bto) == 0)
+
+# were all rows that should be deprecated deprecated?
+stopifnot(
+  tissue_ontology_annotated_table |>
+    filter(is_deprecated) |>
+    pull(tissue_id) |>
+    setequal(tissues_for_deprecation$tissue_id)
+)
+```
+
+## Synonym matching
+
+Although not strictly needed, matching vocabulary to user input by synonym would reduce confusion around which controlled vocabulary to use. Since we have synonyms both from UBERON and BTO we can combine and deduplicate:
+
+```{r}
+#| label: synonyms-unique
+uberon_synonyms_unique <- uberon_synonyms |>
+  filter(
+    uberon_id_short %in% tissue_ontology_annotated_table$id_uberon,
+    !is.na(uberon_id_short)
+  ) |>
+  distinct(uberon_id_short, val) |>
+  mutate(syn_uberon = val, .keep = "unused") |>
+  left_join(
+    tissue_ontology_annotated_table |> filter(!is_deprecated),
+    join_by(uberon_id_short == id_uberon),
+    na_matches = "never"
+  ) |>
+  filter(!is.na(tissue_id))
+
+synonyms_unique <- uberon_synonyms_unique |>
+  filter(!is_deprecated) |>
+  select(tissue_name, tissue_id, syn_bto, syn_val_uberon) |>
+  separate_longer_delim(syn_bto, delim = "|") |>
+  pivot_longer(
+    cols = c(syn_bto, syn_val_uberon),
+    names_to = "syn_source",
+    values_drop_na = TRUE,
+    values_to = "synonym"
+  ) |>
+  # exclude synonyms that are just case switches, where duplicates, just include the first
+  filter(str_to_lower(tissue_name) != synonym) |>
+  group_by(tissue_id, synonym) |>
+  slice_head(n = 1) |>
+  ungroup() |>
+  mutate(synonym_id = row_number()) |>
+  relocate(synonym_id, tissue_name, tissue_id, synonym, syn_source)
+```
+
+## Tissue table cleanup
+
+As a final step, we'll remove unneeded metadata from our updated version of `tissue_ontology`, pick a single description per tissue, and remove comments (in square brackets) from descriptions.
+
+```{r}
+#| label: table-clean
+tissue_ontology_annotated_table_clean <- tissue_ontology_annotated_table |>
+  mutate(
+    description = case_when(
+      !is.na(description_uberon) ~ description_uberon,
+      .default = description_bto
+    ) |>
+      # remove comments in square brackets, optionally preceded by a space
+      str_remove_all(pattern = " ?\\[.+\\]") |>
+      str_trim()
+  ) |>
+  select(
+    tissue_id,
+    tissue_name,
+    rnum,
+    description,
+    id_uberon,
+    id_bto,
+    is_deprecated
+  ) |>
+  # consistency with radb
+  rename(brenda_id = id_bto, uberon_id = id_uberon)
+```
+
+We can now save the resulting tables locally (we upload them to the DB in `r/upload_tissue_vocab.R`)
+
+```{r}
+#| label: save_tables
+
+nanoparquet::write_parquet(
+  x = tissue_ontology_annotated_table_clean,
+  file = "data/processed/tissue_ontology_annotated_table_clean.parquet"
+)
+
+nanoparquet::write_parquet(
+  x = synonyms_unique,
+  file = "data/processed/tissue_ontology_synonyms_table.parquet"
+)
+
+```
+
+```{r}
+#| label: check-ontology-write
+#| results: asis
+# check the table has successfully been written
+dbGetQuery(con_local, "SELECT * FROM vocab.tissue_ontology_full;") |>
+  kable_glimpse()
+```
+
+```{r}
+#| label: check-synonyms-write
+#| results: asis
+# check the table has successfully been written
+dbGetQuery(con_local, "SELECT * FROM vocab.tissue_synonyms;") |>
+  kable_glimpse()
+```
+
+When we want to get the vocabulary inside the application, we can call it thus:
+
+```{r}
+#| label: vocab-query
+
+query <- dbGetQuery(
+  con_local,
+  "SELECT
+  t.tissue_id,
+  t.tissue_name,
+  t.description,
+  t.uberon_id,
+  t.brenda_id,
+  t.rnum,
+  t.is_deprecated,
+  s.synonyms,
+  concat_ws('|', s.synonyms, t.uberon_id, t.brenda_id) AS search_tokens
+FROM vocab.tissue_ontology_full AS t
+LEFT JOIN (
+  SELECT tissue_id,
+         string_agg(synonym, '|' ORDER BY synonym) AS synonyms
+  FROM vocab.tissue_synonyms
+  GROUP BY tissue_id
+) AS s USING (tissue_id);"
+)
+
+active_tissues <- query |>
+  as_tibble() |>
+  filter(!is_deprecated) |>
+  arrange(tissue_name)
+```
+
+
+And an example of the shiny UI:
+
+```{txt}
+#| label: picker-example
+#| output: false
+#| code-fold: show
+
+pickerInput(
+  inputId = "tissue-picker",
+  choices = active_tissues$tissue_name,
+  choicesOpt = list(
+    subtext = active_tissues$description,
+    tokens = active_tissues$search_tokens
+  )
+)
+
+```
+
+### Appendix: Discontinuities in `tissue_id`
+
+This is probably unimportant.
+
+Where are these discontinuities in `tissue_id`?
+
+```{r}
+#| label: id-discontinuities
+#| results: asis
+tissue_ontology_annotated_table |>
+  filter(tissue_id != lag(tissue_id) + 1) |>
+  kable_abbreviate(n = 30)
+```
