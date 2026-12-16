@@ -82,7 +82,7 @@ kable_glimpse <- function(x, n = 20, width = 40) {
         sample_n_safe(col[!is.na(col)], n) |>
           as.character() |>
           # \r escape in some comments needs to be removed
-          str_replace(pattern = "\\r", replacement = "") |>
+          str_replace_all(pattern = "(\\r|\\n)", replacement = "") |>
           str_trunc(width) |>
           str_flatten_comma()
       },

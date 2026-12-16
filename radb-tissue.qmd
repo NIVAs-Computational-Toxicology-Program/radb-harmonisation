@@ -1,7 +1,7 @@
 ---
 title: "RADB tissue_ontology"
 execute:
-  error: false
+  error: true
 html:
   page-layout: full
 ---
@@ -47,13 +47,22 @@ stopifnot(!("" %in% pg_sysenv))
 # assign in environment
 list2env(as.list(pg_sysenv), envir = globalenv())
 
-con <- dbConnect(
+# con <- dbConnect(
+#   RPostgres::Postgres(),
+#   dbname = PGDATABASE,
+#   host = PGHOST,
+#   port = PGPORT,
+#   user = PGUSER,
+#   password = PGPASSWORD
+# )
+
+con_local <- dbConnect(
   RPostgres::Postgres(),
-  dbname = PGDATABASE,
-  host = PGHOST,
-  port = PGPORT,
-  user = PGUSER,
-  password = PGPASSWORD
+  dbname = "radb_local",
+  host = "localhost",
+  port = 5432,
+  user = Sys.getenv("LOCALUSER"),
+  password = Sys.getenv("LOCALPASSWORD")
 )
 
 set.seed(123)
@@ -104,8 +113,8 @@ kable_glimpse <- function(x, n = 20, width = 40) {
       \(col) {
         sample_n_safe(col[!is.na(col)], n) |>
           as.character() |>
-          # \r escape in some comments needs to be removed
-          str_replace_all(pattern = "\\r\\n", replacement = "") |>
+          # remove literal escape characters in text
+          str_replace_all(pattern = "(\\r|\\n)", replacement = "") |>
           str_trunc(width) |>
           str_flatten_comma()
       },
@@ -140,16 +149,20 @@ read_or_write_parquet <- function(con, table_name, file_name) {
 }
 
 tissue_ontology <- read_or_write_parquet(
-  con,
+  con_local,
   "tissue_ontology",
   here::here("data", "tissue_ontology.parquet")
 )
 
 cell_ontology <- read_or_write_parquet(
-  con,
+  con_local,
   "cell_ontology",
   here::here("data", "cell_ontology.parquet")
 )
+```
+
+```{r}
+con_local
 ```
 
 Tissue ontology is in an interesting place:
@@ -173,7 +186,7 @@ To ensure we correctly address #1, we need to find each db table where the tissu
 #| label: tissue-tables
 #| results: asis
 tissue_tables <- dbGetQuery(
-  con,
+  con_local,
   "SELECT table_schema, table_name, column_name, data_type
 FROM information_schema.columns
 WHERE column_name ILIKE '%tissue%'
@@ -183,8 +196,6 @@ ORDER BY table_schema, table_name;
 )
 
 tissue_tables |> kable()
-
-dbDisconnect(con)
 
 ```
 
@@ -233,7 +244,7 @@ The table `user_effect_data` includes both a `tissue_name` and `tissue_id` colum
 #| label: user-effect-data
 #| results: asis
 user_effect_data <- read_or_write_parquet(
-  con,
+  con_local,
   "user_effect_data",
   here::here("data", "user_effect_data.parquet")
 )
@@ -1258,6 +1269,9 @@ active_tissues <- query |>
   as_tibble() |>
   filter(!is_deprecated) |>
   arrange(tissue_name)
+
+dbDisconnect(con_local)
+
 ```
 
 
