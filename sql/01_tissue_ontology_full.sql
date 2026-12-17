@@ -7,6 +7,6 @@ CREATE TABLE vocab.tissue_ontology_full (
     brenda_id VARCHAR(255) NULL,
     rnum INT NOT NULL,
     is_deprecated BOOLEAN NOT NULL DEFAULT FALSE
-)
+);
 
-COMMENT ON TABLE vocab.tissue_ontology_full IS 'Tissue ontology annotated with BTO/UBERON IDs, descriptions.'
+COMMENT ON TABLE vocab.tissue_ontology_full IS 'Tissue ontology annotated with BTO/UBERON IDs, descriptions.';
